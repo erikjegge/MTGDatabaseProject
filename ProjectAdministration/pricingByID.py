@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 from datetime import date
 import time
@@ -35,13 +36,18 @@ def scryfall_call(fn, *args, **kwargs):
                 raise
 
 
-def get_all_card_ids():
+def get_all_card_ids(new_only=False):
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT cardID FROM [dbo].[tbl_MTGCardLibrary] WHERE cardID IS NOT NULL "
-            "EXCEPT SELECT cardID FROM [dbo].[tbl_MTGPriceHistory] WHERE asOfDate = CAST(GETDATE() AS DATE) "
-            "GROUP BY cardID")
+        if new_only:
+            # Cards in the library that have never been priced
+            cursor.execute("SELECT cardID FROM [dbo].[tbl_MTGCardLibrary] WHERE cardID IS NOT NULL "
+                "EXCEPT SELECT cardID FROM [dbo].[tbl_MTGPriceHistory]")
+        else:
+            cursor.execute("SELECT cardID FROM [dbo].[tbl_MTGCardLibrary] WHERE cardID IS NOT NULL "
+                "EXCEPT SELECT cardID FROM [dbo].[tbl_MTGPriceHistory] WHERE asOfDate = CAST(GETDATE() AS DATE) "
+                "GROUP BY cardID")
         return [row[0] for row in cursor.fetchall()]
     finally:
         conn.close()
@@ -58,6 +64,11 @@ def flush_batch(cursor, conn, sql, batch):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Pull Scryfall prices into tbl_MTGPriceHistory.')
+    parser.add_argument('--new-only', action='store_true',
+                        help='Only price cards that have no record in tbl_MTGPriceHistory yet')
+    args = parser.parse_args()
+
     sql = (
         "INSERT INTO [dbo].[tbl_MTGPriceHistory] VALUES(?, ?, ?, ?)"
     )
@@ -70,7 +81,7 @@ if __name__ == '__main__':
     conn = get_connection()
     try:
         cursor = conn.cursor()
-        for card_id in get_all_card_ids():
+        for card_id in get_all_card_ids(new_only=args.new_only):
             try:
                 print(card_id)
                 card = scryfall_call(scrython.cards.Id, id=card_id)

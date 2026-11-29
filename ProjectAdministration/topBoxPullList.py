@@ -10,8 +10,9 @@
     positive FivePPD, ordered by FivePVD descending. A Summary tab up front shows each
     box's hit count and total estimated price of its hits.
 
-    Each box tab starts with five working columns -- Picked, Grade, Subbox (left blank
-    to fill in while pulling), SQL, a formula that builds a
+    Each box tab starts with five working columns -- Picked, Grade, Subbox (pre-filled
+    from the card's subBoxCode, otherwise left blank to fill in while pulling), SQL, a
+    formula that builds a
     "(pkCard, Subbox, 'Grade')," values row from what's typed in, and TCGSku, a
     formula that picks the TCGplayer SKU matching the Grade (NM/LP/MP/HP/DMG) and
     isFoil, left blank until a Grade is entered or when no valid SKU is found.
@@ -24,10 +25,14 @@
 
     Usage:
         python topBoxPullList.py                 # top 5 boxes -> TopBoxes_YYYY-MM-DD.xlsx
+        python topBoxPullList.py --exclude 23,31 # top 5 boxes, skipping boxes 23 and 31
         python topBoxPullList.py --boxCode 99    # one box     -> BoxCode_99_YYYY-MM-DD.xlsx
+        python topBoxPullList.py --boxCode 99 --all  # every card -> BoxCode_99_All_YYYY-MM-DD.xlsx
 
     Single-box mode skips the top-box ranking (so it works for the excluded
     working/holding boxes too) and writes just that box's tab, no Summary.
+    Adding --all drops the price/FivePVD/Damaged filters and includes cards with
+    no TCGplayer SKU row, so the tab lists everything in the box.
     Output is written to OUTPUT_DIR.
 '''
 import argparse
@@ -93,7 +98,7 @@ TOP_BOXES_SQL = '''
 SELECT TOP 5 a.boxCode, SUM(a.EstPrice) AS totalEstPrice, COUNT(1) AS hitCount
 FROM (SELECT TOP 500 *
       FROM dbo.vw_getCardPrices
-      WHERE boxCode NOT IN (0,3,99,1000,1002,1001,9999,10000,3000,10001)
+      WHERE boxCode NOT IN (0,3,1000,1002,1001,9999,10000,3000,10001){extra_exclude}
         AND EstPrice >= .25
         AND Damaged <> 1
       ORDER BY FivePVD DESC) AS a
@@ -107,9 +112,20 @@ FROM dbo.vw_getCardPrices vgcp
 	INNER JOIN [dbo].[tbl_TCGSkus_Crosstab] ttc ON vgcp.[tcgPlayerID] = ttc.[tcgPlayerID]
     LEFT JOIN dbo.tbl_MTGSetLibrary csl ON vgcp.[set] = csl.[setCode]
 WHERE vgcp.EstPrice >= .25
-  AND vgcp.FivePVD > 0
+  AND vgcp.FivePVD >= 0
   AND vgcp.Damaged <> 1
   AND vgcp.boxCode = ?
+ORDER BY FivePVD DESC
+'''
+
+# --all: every card in the box, no price/FivePVD/Damaged filters. LEFT JOIN on the
+# SKU crosstab so cards without a TCGplayer SKU row still show up (TCGSku stays blank).
+BOX_ALL_CARDS_SQL = '''
+SELECT *
+FROM dbo.vw_getCardPrices vgcp
+	LEFT JOIN [dbo].[tbl_TCGSkus_Crosstab] ttc ON vgcp.[tcgPlayerID] = ttc.[tcgPlayerID]
+    LEFT JOIN dbo.tbl_MTGSetLibrary csl ON vgcp.[set] = csl.[setCode]
+WHERE vgcp.boxCode = ?
 ORDER BY FivePVD DESC
 '''
 
@@ -121,19 +137,21 @@ def get_connection():
     )
 
 
-def get_top_boxes(conn):
+def get_top_boxes(conn, exclude=()):
+    '''Ranks boxes by top-500 hits, leaving out any boxCodes in exclude entirely.'''
+    extra_exclude = f"\n        AND boxCode NOT IN ({','.join('?' * len(exclude))})" if exclude else ''
     cursor = conn.cursor()
-    cursor.execute(TOP_BOXES_SQL)
+    cursor.execute(TOP_BOXES_SQL.format(extra_exclude=extra_exclude), *exclude)
     return [
         {'boxCode': row.boxCode, 'totalEstPrice': row.totalEstPrice, 'hitCount': row.hitCount}
         for row in cursor.fetchall()
     ]
 
 
-def get_box_cards(conn, box_code):
+def get_box_cards(conn, box_code, include_all=False):
     '''Returns (column names, rows) for one box.'''
     cursor = conn.cursor()
-    cursor.execute(BOX_CARDS_SQL, box_code)
+    cursor.execute(BOX_ALL_CARDS_SQL if include_all else BOX_CARDS_SQL, box_code)
     columns = [col[0] for col in cursor.description]
     return columns, [list(row) for row in cursor.fetchall()]
 
@@ -171,6 +189,7 @@ def write_workbook(top_boxes, cards_by_box, out_path, include_summary=True):
         letter = {name: get_column_letter(i) for i, name in reversed(list(enumerate(headers, start=1)))}
         _header(ws, headers + [name for name, _ in IMPORT_COLUMNS])
         last_row = len(rows) + 1
+        sub_box_index = columns.index('subBoxCode')
         for excel_row, row in enumerate(rows, start=2):
             sql = SQL_FORMULA.format(pk=letter['pkCard'], r=excel_row)
             sku = TCGSKU_FORMULA.format(
@@ -185,35 +204,54 @@ def write_workbook(top_boxes, cards_by_box, out_path, include_summary=True):
                 IMPORT_FORMULA.format(value=value.format(**refs), **refs)
                 for _, value in IMPORT_COLUMNS
             ]
-            ws.append([None, None, None, sql, sku] + row + import_cells)
+            # Pre-fill Subbox from the card's subBoxCode; cards without one stay blank to fill in
+            ws.append([None, None, row[sub_box_index], sql, sku] + row + import_cells)
         _autosize_columns(ws)
 
     wb.save(out_path)
+
+
+def _box_code_list(value):
+    try:
+        return [int(code) for code in value.split(',') if code.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'expected comma-separated box numbers, got {value!r}')
 
 
 def main():
     parser = argparse.ArgumentParser(description='Build a box pull list workbook.')
     parser.add_argument('--boxCode', type=int,
                         help='Only build the pull list for this box instead of the top 5')
+    parser.add_argument('--all', action='store_true',
+                        help='With --boxCode, include every card in the box (no price/FivePVD/Damaged filters)')
+    parser.add_argument('--exclude', type=_box_code_list, default=[],
+                        help='Comma-separated boxCodes to leave out of the top 5 ranking, e.g. 23,31,41,14')
     args = parser.parse_args()
+    if args.all and args.boxCode is None:
+        parser.error('--all requires --boxCode')
+    if args.exclude and args.boxCode is not None:
+        parser.error('--exclude only applies to the default top 5 mode, not --boxCode')
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if args.boxCode is not None:
-        out_path = os.path.join(OUTPUT_DIR, f'BoxCode_{args.boxCode}_{date.today():%Y-%m-%d}.xlsx')
+        suffix = '_All' if args.all else ''
+        out_path = os.path.join(OUTPUT_DIR, f'BoxCode_{args.boxCode}{suffix}_{date.today():%Y-%m-%d}.xlsx')
     else:
         out_path = os.path.join(OUTPUT_DIR, f'TopBoxes_{date.today():%Y-%m-%d}.xlsx')
 
     conn = get_connection()
     try:
         if args.boxCode is not None:
-            columns, rows = get_box_cards(conn, args.boxCode)
-            print(f'Box {args.boxCode}: {len(rows)} cards to pull')
+            columns, rows = get_box_cards(conn, args.boxCode, include_all=args.all)
+            print(f'Box {args.boxCode}: {len(rows)} cards{" (all)" if args.all else " to pull"}')
             box = {'boxCode': args.boxCode, 'hitCount': None, 'totalEstPrice': None}
             write_workbook([box], {args.boxCode: (columns, rows)}, out_path, include_summary=False)
             print(f'Wrote {out_path}')
             return
 
-        top_boxes = get_top_boxes(conn)
+        if args.exclude:
+            print(f"Excluding boxes: {', '.join(map(str, args.exclude))}")
+        top_boxes = get_top_boxes(conn, args.exclude)
         if not top_boxes:
             print('No boxes returned by the top-box query.')
             return

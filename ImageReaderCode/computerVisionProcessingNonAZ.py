@@ -98,8 +98,13 @@ def call_cv(read_image_path, write_image_path, setAbrev):
             print(f"Failed to load image: {read_image_path}")
             card_name = "XXX"
         else:
+            # scanner output is already cropped to an upright card (~63:88), whatever the
+            # filename prefix is (Document_, Scanner<date>_, ...) -- detect it by shape
+            img_h, img_w = img.shape[:2]
+            is_cropped_card = 0.66 <= img_w / img_h <= 0.78
+
             # 1️⃣ Rotate counter-clockwise unless it's from the scanner then don't
-            if ('Document_' not in read_image_path) and ('imageV3_' not in read_image_path):
+            if not is_cropped_card and ('Document_' not in read_image_path) and ('imageV3_' not in read_image_path):
                 img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
             # 2️⃣ Grayscale + slight upscale
@@ -109,11 +114,17 @@ def call_cv(read_image_path, write_image_path, setAbrev):
             h, w = gray.shape
 
             if ('imageV3_' in read_image_path):
-                # 3️⃣ Crop top-half name region
+                # 3️⃣ already cropped by CropAndOrient.py -- keep full width so the name isn't clipped
                 y1 = 0
                 y2 = int(h * 0.20)
                 x1 = 0
                 x2 = w
+            elif is_cropped_card:
+                # name bar only -- skip the mana cost on the right and the art below
+                y1 = int(h * 0.03)
+                y2 = int(h * 0.15)
+                x1 = int(w * 0.05)
+                x2 = int(w * 0.80)
             else:
                 y1 = int(h * 0.05)
                 y2 = int(h * 0.35)
@@ -137,7 +148,8 @@ def call_cv(read_image_path, write_image_path, setAbrev):
                 # Normalize
                 t = t.strip()
 
-                if t and t.replace(" ", "").isalpha():
+                # allow punctuation that shows up in real names ("Tetsuko Umezawa, Fugitive")
+                if t and re.sub(r"[ ,'\-]", "", t).isalpha():
                     cleaned_tokens.append(t)
 
             if not cleaned_tokens:

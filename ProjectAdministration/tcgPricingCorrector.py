@@ -8,9 +8,9 @@
            =IF(K2-1.99<1, ROUND(MAX(F, F+((K2-1.99)*0.23)), 2), K2-1.49)
        where F (the price floor) depends on how long the card has sat in
        inventory box 10001 (matched by product name + set name):
-           under a month, or no inventory match  -> 0.23
-           older than a month                    -> 0.17
-           older than two months, or no date     -> 0.13
+           under a month, or no inventory match  -> 0.30
+           older than a month                    -> 0.25
+           older than two months, or no date     -> 0.20
     3. Keeps only rows whose TCG Marketplace Price actually changed (rows
        already at the correct price, or with no TCG Low Price With Shipping
        to recalculate from, are dropped).
@@ -39,9 +39,9 @@ SET_FIELD = 'Set Name'
 REQUIRED_FIELDS = (QTY_FIELD, SHIPPED_LOW_FIELD, MARKETPLACE_PRICE_FIELD, NAME_FIELD, SET_FIELD)
 
 INVENTORY_BOX_CODE = 10001
-DEFAULT_FLOOR = 0.23
-OLD_FLOOR = 0.17        # older than one month
-VERY_OLD_FLOOR = 0.13   # older than two months, or no date
+DEFAULT_FLOOR = 0.28
+OLD_FLOOR = 0.23        # older than one month
+VERY_OLD_FLOOR = 0.18   # older than two months, or no date
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ def calculate_marketplace_price(shipped_low, floor=DEFAULT_FLOOR):
     '''
     adjusted = shipped_low - 1.99
     if adjusted < 1:
-        value = max(floor, floor + (adjusted * 0.23))
+        value = max(floor, floor + (adjusted * 0.28))
         return round(value, 2)
     return round(shipped_low - 1.49, 2)
 

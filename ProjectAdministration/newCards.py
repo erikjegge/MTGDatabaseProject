@@ -239,180 +239,180 @@ def scryfall_call_with_name_scramble(name, set_code):
 
 
 def main():
-    # conn = pyodbc.connect(DB_CONN_STR)
-    # cursor = conn.cursor()
-    # cursor.execute(
-    #     "SELECT cardName, [set], pkCard, filepath "
-    #     "FROM [dbo].[tbl_MTGCardLibrary] "
-    #     "WHERE [cardID] IS NULL AND [set] = 'XXX' AND cardName <> 'XXX' AND filepath like 'imageV3_%' "
-    #     "ORDER BY [set], cardName"
-    # )
-    # listOfCards = [list(row) for row in cursor.fetchall()]
-    # cursor.close()
-    # conn.close()
+    conn = pyodbc.connect(DB_CONN_STR)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT cardName, [set], pkCard, filepath "
+        "FROM [dbo].[tbl_MTGCardLibrary] "
+        "WHERE [cardID] IS NULL AND [set] = 'XXX' AND cardName <> 'XXX' AND filepath like 'imageV3_%' "
+        "ORDER BY [set], cardName"
+    )
+    listOfCards = [list(row) for row in cursor.fetchall()]
+    cursor.close()
+    conn.close()
 
-    # for r in listOfCards:
-    #     setfinal = r[1]
-    #     pkCard = r[2]
-    #     filePath = r[3]
-    #     matchedCardID = None
+    for r in listOfCards:
+        setfinal = r[1]
+        pkCard = r[2]
+        filePath = r[3]
+        matchedCardID = None
 
-    #     try:
-    #         conn = pyodbc.connect(DB_CONN_STR)
-    #         cursor = conn.cursor()
+        try:
+            conn = pyodbc.connect(DB_CONN_STR)
+            cursor = conn.cursor()
 
-    #         print('<><><><><><><><><><><><><><><><>')
-    #         print(r[0])
+            print('<><><><><><><><><><><><><><><><>')
+            print(r[0])
 
-    #         data = scryfall_call(scrython.cards.Search, q="++{}".format(r[0]))
-    #         results = data.data()
-    #         if len(results) == 1:
-    #             matchedCardID = results[0]["id"]
-    #             print(f'Only one result found from Scryfall with name: {r[0]}, using id: {matchedCardID}')
-    #         else:
-    #             for card in results:
-    #                 scryid_to_set[card["id"]] = card["set"].upper()
-    #             candidate_scryids = [card["id"] for card in results]
-    #             best_match, score = find_best_match(
-    #                 os.path.join(IMAGE_ARCH, setfinal, filePath),
-    #                 candidate_scryids,
-    #                 True
-    #             )
-    #             print('-----------------------------')
-    #             predicted_set = get_set_for_scryid(best_match)
-    #             print(pkCard)
-    #             print(filePath)
-    #             print(f"Best match: {best_match}")
-    #             print(f"Score: {score}")
-    #             print(f"Predicted set: {predicted_set}")
-    #             cardImage = save_debug_images(
-    #                 os.path.join(IMAGE_ARCH, setfinal, filePath),
-    #                 best_match, predicted_set, score
-    #             )
-    #             cursor.execute(
-    #                 "INSERT INTO [dbo].[tbl_MTGCardLibraryVerify] (pkCard, matchCardID, cardImage) VALUES (?, ?, ?)",
-    #                 pkCard, best_match, cardImage
-    #             )
-    #             conn.commit()
-    #             print(f'Inserted into verification table: pkCard={pkCard}, matchCardID={best_match}')
-    #             matchedCardID = None
+            data = scryfall_call(scrython.cards.Search, q="++{}".format(r[0]))
+            results = data.data()
+            if len(results) == 1:
+                matchedCardID = results[0]["id"]
+                print(f'Only one result found from Scryfall with name: {r[0]}, using id: {matchedCardID}')
+            else:
+                for card in results:
+                    scryid_to_set[card["id"]] = card["set"].upper()
+                candidate_scryids = [card["id"] for card in results]
+                best_match, score = find_best_match(
+                    os.path.join(IMAGE_ARCH, setfinal, filePath),
+                    candidate_scryids,
+                    True
+                )
+                print('-----------------------------')
+                predicted_set = get_set_for_scryid(best_match)
+                print(pkCard)
+                print(filePath)
+                print(f"Best match: {best_match}")
+                print(f"Score: {score}")
+                print(f"Predicted set: {predicted_set}")
+                cardImage = save_debug_images(
+                    os.path.join(IMAGE_ARCH, setfinal, filePath),
+                    best_match, predicted_set, score
+                )
+                cursor.execute(
+                    "INSERT INTO [dbo].[tbl_MTGCardLibraryVerify] (pkCard, matchCardID, cardImage) VALUES (?, ?, ?)",
+                    pkCard, best_match, cardImage
+                )
+                conn.commit()
+                print(f'Inserted into verification table: pkCard={pkCard}, matchCardID={best_match}')
+                matchedCardID = None
 
-    #         if matchedCardID is None:
-    #             cursor.close()
-    #             conn.close()
-    #             continue
+            if matchedCardID is None:
+                cursor.close()
+                conn.close()
+                continue
 
-    #         card = scryfall_call(scrython.cards.Id, id=matchedCardID)
+            card = scryfall_call(scrython.cards.Id, id=matchedCardID)
 
-    #         try:
-    #             card_type = card.type_line()
-    #         except KeyError:
-    #             card_type = ''
+            try:
+                card_type = card.type_line()
+            except KeyError:
+                card_type = ''
 
-    #         try:
-    #             manaCost = card.mana_cost()
-    #         except KeyError:
-    #             manaCost = ''
+            try:
+                manaCost = card.mana_cost()
+            except KeyError:
+                manaCost = ''
 
-    #         try:
-    #             colors = ''.join(card.colors())
-    #         except KeyError:
-    #             colors = ''
+            try:
+                colors = ''.join(card.colors())
+            except KeyError:
+                colors = ''
 
-    #         try:
-    #             realName = ''.join(card.name())
-    #         except KeyError:
-    #             realName = ''
+            try:
+                realName = ''.join(card.name())
+            except KeyError:
+                realName = ''
 
-    #         try:
-    #             set = card.set_code().upper()
-    #         except KeyError:
-    #             set = ''
+            try:
+                set = card.set_code().upper()
+            except KeyError:
+                set = ''
 
-    #         cardId = card.id()
+            cardId = card.id()
 
-    #         try:
-    #             cursor.execute(
-    #                 "UPDATE [dbo].[tbl_MTGCardLibrary] "
-    #                 "SET manaCost = ?, color = ?, [type] = ?, [cardID] = ?, cardName = ?, [set] = ? "
-    #                 "WHERE pkCard = ?",
-    #                 str(manaCost), str(colors), str(card_type), str(cardId), str(realName), str(set), str(pkCard)
-    #             )
-    #             conn.commit()
-    #         except pyodbc.OperationalError as e:
-    #             print("Commit failed:", e)
+            try:
+                cursor.execute(
+                    "UPDATE [dbo].[tbl_MTGCardLibrary] "
+                    "SET manaCost = ?, color = ?, [type] = ?, [cardID] = ?, cardName = ?, [set] = ? "
+                    "WHERE pkCard = ?",
+                    str(manaCost), str(colors), str(card_type), str(cardId), str(realName), str(set), str(pkCard)
+                )
+                conn.commit()
+            except pyodbc.OperationalError as e:
+                print("Commit failed:", e)
 
-    #         cursor.close()
-    #         conn.close()
+            cursor.close()
+            conn.close()
 
-    #     except Exception as e:
-    #         print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
+        except Exception as e:
+            print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
     
-    # # Need to add second and third data set process here.
-    # # 2. Have ID but set = XXX
-    # print('trying 2nd scenario')
-    # conn = pyodbc.connect(DB_CONN_STR)
-    # cursor = conn.cursor()
-    # cursor.execute(
-    #     "SELECT [cardID], pkCard "
-    #     "FROM [dbo].[tbl_MTGCardLibrary] "
-    #     "WHERE [cardID] IS NOT NULL AND [set] = 'XXX' "
-    #     "ORDER BY [set], cardName"
-    # )
-    # listOfCards = [list(row) for row in cursor.fetchall()]
-    # cursor.close()
-    # conn.close()
+    # Need to add second and third data set process here.
+    # 2. Have ID but set = XXX
+    print('trying 2nd scenario')
+    conn = pyodbc.connect(DB_CONN_STR)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT [cardID], pkCard "
+        "FROM [dbo].[tbl_MTGCardLibrary] "
+        "WHERE [cardID] IS NOT NULL AND [set] = 'XXX' "
+        "ORDER BY [set], cardName"
+    )
+    listOfCards = [list(row) for row in cursor.fetchall()]
+    cursor.close()
+    conn.close()
 
-    # for x in listOfCards:
-    #     cardID = x[0]
-    #     pkCard = x[1]
-    #     try:
-    #         conn = pyodbc.connect(DB_CONN_STR)
-    #         cursor = conn.cursor()
+    for x in listOfCards:
+        cardID = x[0]
+        pkCard = x[1]
+        try:
+            conn = pyodbc.connect(DB_CONN_STR)
+            cursor = conn.cursor()
 
-    #         card = scryfall_call(scrython.cards.Id, id=cardID)
+            card = scryfall_call(scrython.cards.Id, id=cardID)
 
-    #         try:
-    #             card_type = card.type_line()
-    #         except KeyError:
-    #             card_type = ''
+            try:
+                card_type = card.type_line()
+            except KeyError:
+                card_type = ''
 
-    #         try:
-    #             manaCost = card.mana_cost()
-    #         except KeyError:
-    #             manaCost = ''
+            try:
+                manaCost = card.mana_cost()
+            except KeyError:
+                manaCost = ''
 
-    #         try:
-    #             colors = ''.join(card.colors())
-    #         except KeyError:
-    #             colors = ''
+            try:
+                colors = ''.join(card.colors())
+            except KeyError:
+                colors = ''
 
-    #         try:
-    #             realName = ''.join(card.name())
-    #         except KeyError:
-    #             realName = ''
+            try:
+                realName = ''.join(card.name())
+            except KeyError:
+                realName = ''
 
-    #         try:
-    #             set = card.set_code().upper()
-    #         except KeyError:
-    #             set = ''
+            try:
+                set = card.set_code().upper()
+            except KeyError:
+                set = ''
 
-    #         try:
-    #             cursor.execute(
-    #                 "UPDATE [dbo].[tbl_MTGCardLibrary] "
-    #                 "SET manaCost = ?, color = ?, [type] = ?, cardName = ?, [set] = ? "
-    #                 "WHERE pkCard = ?",
-    #                 str(manaCost), str(colors), str(card_type), str(realName), str(set), str(pkCard)
-    #             )
-    #             conn.commit()
-    #         except pyodbc.OperationalError as e:
-    #             print("Commit failed:", e)
+            try:
+                cursor.execute(
+                    "UPDATE [dbo].[tbl_MTGCardLibrary] "
+                    "SET manaCost = ?, color = ?, [type] = ?, cardName = ?, [set] = ? "
+                    "WHERE pkCard = ?",
+                    str(manaCost), str(colors), str(card_type), str(realName), str(set), str(pkCard)
+                )
+                conn.commit()
+            except pyodbc.OperationalError as e:
+                print("Commit failed:", e)
 
-    #         cursor.close()
-    #         conn.close()
+            cursor.close()
+            conn.close()
 
-    #     except Exception as e:
-    #         print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
+        except Exception as e:
+            print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
 
 
     # 3. CardID NULL, Card name <> XXX, Set <> XXX
