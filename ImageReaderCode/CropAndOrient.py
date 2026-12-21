@@ -8,6 +8,9 @@ INPUT_DIR = "Z:/MTGImages/XXX"
 
 #os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+# only files from the scanner that needs cropping start with this -- everything else is left alone
+CROP_PREFIX = "imageV3_"
+
 # 🔧 Tune these once
 ROTATE = True
 
@@ -52,7 +55,7 @@ def process_image(path, output_path):
 
 
 for filename in os.listdir(INPUT_DIR):
-    if filename.lower().endswith((".jpg", ".jpeg", ".png")):
+    if filename.startswith(CROP_PREFIX) and filename.lower().endswith((".jpg", ".jpeg", ".png")):
         input_path = os.path.join(INPUT_DIR, filename)
         #output_path = os.path.join(OUTPUT_DIR, filename)
 
