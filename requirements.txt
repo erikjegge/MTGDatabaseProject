@@ -5,3 +5,6 @@ pyodbc
 python-decouple
 numpy
 tqdm
+anthropic
+pydantic
+requests

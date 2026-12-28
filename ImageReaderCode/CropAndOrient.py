@@ -14,12 +14,14 @@ CROP_PREFIX = "imageV3_"
 # 🔧 Tune these once
 ROTATE = True
 
-# Current config crop values!
+# The card sits at about y 510-3200, x 440-2350. Keep 200px around it, because cards that sit
+# off-centre were losing the edge of their name and set code.
+# newCards.py (trim_to_card) relies on this margin.
 CROP = {
-    "y1": 510, 
-    "y2": 3200,
-    "x1": 440, 
-    "x2": 2350 
+    "y1": 310,
+    "y2": 3400,
+    "x1": 240,
+    "x2": 2550
 }
 
 def rotate_image(image, angle):
@@ -38,6 +40,12 @@ def process_image(path, output_path):
         print(f"Failed to load {path}")
         return
 
+    # only raw camera frames (sideways, 4056x3040) -- cropping an already cropped file ruins it
+    h, w = img.shape[:2]
+    if w <= h or w < CROP["y2"] or h < CROP["x2"]:
+        print(f"Already cropped, skipping {path}")
+        return
+
     # 1. Rotate (fix orientation)
     if ROTATE:
         img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -47,10 +55,7 @@ def process_image(path, output_path):
     # 2. Crop
     cropped = img[CROP["y1"]:CROP["y2"], CROP["x1"]:CROP["x2"]]
 
-    # 3. Optional resize (standardize size for matching)
-    cropped = cv2.resize(cropped, (488, 680))  # MTG card ratio
-
-    # Save
+    # Save at full resolution -- the small print is what identifies the card
     cv2.imwrite(output_path, cropped)
 
 
