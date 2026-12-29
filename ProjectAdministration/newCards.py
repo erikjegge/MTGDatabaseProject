@@ -1,59 +1,30 @@
 '''
     This program is designed to read only new cards into the db and populate meta data in the MTG library table only
+
+    Only cards without a cardID are matched. Every match goes to tbl_MTGCardLibraryVerify for
+    review, unless Scryfall has exactly one printing of the card, in which case there is nothing
+    to choose between and it is saved straight to the library.
+
+    Cards are matched against tbl_MasterCardTable and the images in Z:/MTGCardImages (both filled by
+    scryfalltinker.py). Scryfall is only searched when nothing there fits. A paper printing found
+    that way is added to both, and digital-only printings are never matched.
+
+        python newCards.py               every card without a cardID that isn't waiting for review
+        python newCards.py --limit 25    a random 25 of them (scan reading step only)
+        python newCards.py --skip-tried  leave out cards that were already tried on an earlier run
 '''
-import os
-import time
+import argparse
+import csv
 import itertools
-import scrython
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+
 import pyodbc
 from decouple import config
-import numpy as np
-from PIL import Image, ImageEnhance
-import imagehash
-import torch
-import torch.nn as nn
+from PIL import Image
 
-# -------------------
-# LOAD CNN MODEL
-# -------------------
-MODEL_PATH = "mtg_symbol_model.pth"
-CLASS_MAP_PATH = "mtg_symbol_classes.txt"
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-with open(CLASS_MAP_PATH, "r") as f:
-    classes = [line.strip() for line in f.readlines()]
-
-
-class SimpleCNN(nn.Module):
-    def __init__(self, num_classes):
-        super().__init__()
-
-        self.conv = nn.Sequential(
-            nn.Conv2d(1, 16, 3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-
-            nn.Conv2d(16, 32, 3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-        )
-
-        self.fc = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(32 * 16 * 16, 128),
-            nn.ReLU(),
-            nn.Linear(128, num_classes)
-        )
-
-    def forward(self, x):
-        x = self.conv(x)
-        return self.fc(x)
-
-
-model = SimpleCNN(num_classes=len(classes)).to(device)
-model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
-model.eval()
+import cardVision
 
 server = config('SERVER')
 database = config('DATABASE')
@@ -66,419 +37,337 @@ IMAGE_ARCH = "Z:/MTGArchived"
 TEST_IMAGE_DIR = "Z:/MTGTest/SetMatchTest"
 MODEL_IMAGE_DIR = "Z:/MTGTest/ModelImages"
 
+# One line per card tried. Cards that still have no cardID are tried again on every run, including
+# ones whose match was rejected. --skip-tried uses this log to leave them out.
+ATTEMPT_LOG = "Z:/MTGTest/cardVisionAttempts.csv"
+LOG_COLUMNS = ["time", "pkCard", "outcome", "matchCardID", "match", "method", "read_name",
+               "read_set", "read_number", "read_year", "cost", "notes", "file"]
+
+WORKERS = 6
+MAX_ERRORS_IN_A_ROW = 10
+
 DB_CONN_STR = f'DRIVER={driver};PORT=1433;SERVER={server};PORT=1443;DATABASE={database};UID={username};PWD={password}'
 
-scryid_to_set = {}
 
-
-def predict_set(image_path):
-    img = preprocess_image(image_path)
-    symbol = crop_set_symbol(img).convert("L").resize((64, 64))
-    arr = np.array(symbol) / 255.0
-    tensor = torch.tensor(arr).unsqueeze(0).unsqueeze(0).float().to(device)
-
-    with torch.no_grad():
-        output = model(tensor)
-        probs = torch.softmax(output, dim=1)
-        pred_idx = torch.argmax(probs, dim=1).item()
-        confidence = probs[0][pred_idx].item()
-
-    return classes[pred_idx], confidence
-
-
-def save_debug_images(input_path, best_match_id, predicted_set=None, score=0.0):
-    os.makedirs(TEST_IMAGE_DIR, exist_ok=True)
-
-    inputfilename = os.path.basename(input_path)
-    input_crop = crop_set_symbol(preprocess_image(input_path))
-    match_path = os.path.join(IMAGE_DIR, f"{best_match_id}.png")
-
-    input_crop_str = ''
-    if predicted_set:
-        input_crop_str = f"{predicted_set}_{int(score * 1000)}_{inputfilename}"
-        input_crop.save(os.path.join(MODEL_IMAGE_DIR, input_crop_str))
-
-    if os.path.exists(match_path):
-        match_crop = crop_set_symbol(preprocess_image(match_path))
-        match_crop.save(os.path.join(TEST_IMAGE_DIR, f"{best_match_id}_matched_{inputfilename}"))
-        input_crop.save(os.path.join(TEST_IMAGE_DIR, f"{best_match_id}_compare_{inputfilename}"))
-
-    print(f"Saved debug images to {TEST_IMAGE_DIR}")
-    return input_crop_str
-
-
-def preprocess_symbol(img):
-    return ImageEnhance.Contrast(img).enhance(2.0)
-
-
-def crop_set_symbol(img: Image.Image):
-    width, height = img.size
-    return img.crop((
-        int(width * 0.78),
-        int(height * 0.48),
-        int(width * 0.98),
-        int(height * 0.72)
-    ))
-
-
-def get_symbol_hash(path):
-    return imagehash.phash(preprocess_symbol(crop_set_symbol(preprocess_image(path))))
-
-
-def preprocess_image(path):
-    return Image.open(path).convert("L").resize((512, 512))
-
-
-def get_hash(path):
-    return imagehash.phash(preprocess_image(path))
-
-
-def get_set_for_scryid(scryid):
-    return scryid_to_set.get(scryid)
-
-
-def find_best_match(input_image_path, candidate_scryids, setCompare=False):
-    fadeSetList = ['PLST', 'ANB', 'CHR', 'SLC']
-
-    if setCompare:
-        print("Using CNN set classification...")
-
-        try:
-            predicted_set, confidence = predict_set(input_image_path)
-            print(f"CNN predicted set: {predicted_set} (conf: {confidence:.2f})")
-        except Exception as e:
-            print(f"CNN failed: {e}")
-            return None, None
-
-        filtered_candidates = [
-            scryid for scryid in candidate_scryids
-            if scryid_to_set.get(scryid) == predicted_set
-        ]
-
-        if not filtered_candidates:
-            print("No candidates in predicted set, falling back to hash comparison against all candidates")
-            filtered_candidates = candidate_scryids
-        elif len(filtered_candidates) == 1:
-            if get_set_for_scryid(filtered_candidates[0]) not in fadeSetList:
-                print(f"Only one candidate in predicted set, using that match: {filtered_candidates[0]}")
-                return filtered_candidates[0], confidence
-
-        if confidence >= 0.75 and predicted_set not in fadeSetList:
-            print("CNN confidence is high, skipping HASH comparison and returning best guess")
-            return filtered_candidates[0], confidence
-
-        input_hash = get_hash(input_image_path)
-        best_match = None
-        best_score = float("inf")
-
-        for scryid in filtered_candidates:
-            compare_path = os.path.join(IMAGE_DIR, f"{scryid}.png")
-            if not os.path.exists(compare_path):
-                continue
-            diff = input_hash - get_hash(compare_path)
-            if diff < best_score and get_set_for_scryid(scryid) not in fadeSetList:
-                best_score = diff
-                best_match = scryid
-
-        print(f"Final match after HASH filter: {best_match} (confidence score: {confidence})")
-        return best_match, confidence
-
-
-def scryfall_call(fn, *args, **kwargs):
-    """Call a scrython constructor with retry on rate limit."""
-    while True:
-        time.sleep(0.5)
-        try:
-            return fn(*args, **kwargs)
-        except scrython.foundation.ScryfallError as e:
-            if 'rate' in str(e).lower():
-                print('Rate limited by Scryfall, waiting 65 seconds...')
-                time.sleep(65)
-            else:
-                raise
-
-
-def scryfall_call_with_name_scramble(name, set_code):
-    """Try cleaned and word-order permutations of `name` when the exact lookup fails.
-
-    Filters out garbage tokens (1-2 chars, e.g. 't', 'Lo') before permuting.
-    Only generates permutations for names with 4 or fewer words to avoid
-    combinatorial explosion.
-    """
+# -------------------
+# DATABASE
+# -------------------
+def query(sql, *params):
+    conn = pyodbc.connect(DB_CONN_STR)
     try:
-        return scryfall_call(scrython.cards.Named, exact=name, set=set_code)
-    except scrython.foundation.ScryfallError as e:
-        if 'No cards found' not in str(e):
-            raise
+        return [list(row) for row in conn.cursor().execute(sql, *params).fetchall()]
+    finally:
+        conn.close()
 
-    words = [w for w in name.split() if len(w) > 2]
 
-    if not words:
-        msg = f'No valid words remaining after filtering "{name}"'
-        raise scrython.foundation.ScryfallError({'details': msg}, msg)
+def execute(sql, *params):
+    conn = pyodbc.connect(DB_CONN_STR)
+    try:
+        conn.cursor().execute(sql, *params)
+        conn.commit()
+    finally:
+        conn.close()
 
-    if len(words) <= 4:
-        candidates = list(dict.fromkeys(' '.join(p) for p in itertools.permutations(words)))
+
+def load_master_table():
+    rows = query("SELECT ScryID, CardName, SetCode FROM [dbo].[tbl_MasterCardTable] "
+                 "WHERE ScryID IS NOT NULL AND CardName IS NOT NULL AND SetCode IS NOT NULL")
+    cardVision.load_catalog(rows)
+    print(f'{len(rows)} printings in the master table')
+
+
+def add_to_master(card):
+    """Keep a paper printing found on Scryfall, so it is matched locally next time."""
+    if cardVision.in_catalog(card) or card["digital"]:
+        return
+    execute(
+        "INSERT INTO [dbo].[tbl_MasterCardTable] (CardName, ScryID, SetCode) SELECT ?, ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM [dbo].[tbl_MasterCardTable] WHERE ScryID = ?)",
+        card["name"], card["id"], card["set"].upper(), card["id"]
+    )
+    cardVision.add_to_catalog(card["id"], card["name"], card["set"])
+    print(f'  added to the master table: {describe(card)}')
+    try:
+        cardVision.save_image(card)
+    except Exception as e:      # the match is still good without the image
+        print(f'  image not saved [{type(e).__name__}]: {e}')
+
+
+def save_to_library(pkCard, card):
+    execute(
+        "UPDATE [dbo].[tbl_MTGCardLibrary] "
+        "SET manaCost = ?, color = ?, [type] = ?, [cardID] = ?, cardName = ?, [set] = ? "
+        "WHERE pkCard = ?",
+        card.get("mana_cost", ""), "".join(card.get("colors", [])), card.get("type_line", ""),
+        card["id"], card["name"], card["set"].upper(), pkCard
+    )
+
+
+def save_name(pkCard, name):
+    """Replace the OCR name. The set and cardID wait for review."""
+    execute("UPDATE [dbo].[tbl_MTGCardLibrary] SET cardName = ? WHERE pkCard = ? AND cardID IS NULL",
+            name, pkCard)
+
+
+def send_to_verify(pkCard, card, scan_path):
+    cardImage = save_review_images(scan_path, card)
+    execute(
+        "INSERT INTO [dbo].[tbl_MTGCardLibraryVerify] (pkCard, matchCardID, cardImage) VALUES (?, ?, ?)",
+        pkCard, card["id"] if card else None, cardImage
+    )
+
+
+def find_scan(setCode, filepath):
+    """Scans stay in the folder they were scanned into, even after the card's set is filled in."""
+    path = os.path.join(IMAGE_ARCH, setCode, filepath or '')
+    unsorted = os.path.join(IMAGE_ARCH, 'XXX', filepath or '')
+    return unsorted if not os.path.isfile(path) and os.path.isfile(unsorted) else path
+
+
+# -------------------
+# REVIEW IMAGES
+# -------------------
+def trim_to_card(image):
+    """Cut a full-size scan down to the card. Scans around 500x700 are already just the card."""
+    width, height = image.size
+    if width < 1500:
+        return image
+    if width > height:      # straight off the camera, never went through CropAndOrient.py
+        return image.transpose(Image.ROTATE_90).crop((440, 510, 2350, 3200))
+    # CropAndOrient.py leaves a 200px margin around a 1910x2690 card
+    return image.crop((int(width * 200 / 2310), int(height * 200 / 3090),
+                       int(width * 2110 / 2310), int(height * 2890 / 3090)))
+
+
+def crop_set_symbol(path):
+    with Image.open(path) as opened:
+        if opened.width > opened.height and os.path.basename(path).startswith("image_"):
+            # older camera rig: the card is sideways, tilted, and not always in the same spot
+            upright = opened.convert("L").transpose(Image.ROTATE_90).rotate(7.5, resample=Image.BILINEAR)
+            return upright.crop((1900, 2600, 2500, 3250)).resize((200, 217))
+        img = trim_to_card(opened).convert("L").resize((512, 512))
+    width, height = img.size
+    return img.crop((int(width * 0.78), int(height * 0.48), int(width * 0.98), int(height * 0.72)))
+
+
+def save_review_images(scan_path, card):
+    """Save the symbol crops used for review. Returns the file name for the cardImage column.
+
+    copyCorrectPhotos.py reads the set from the part of that name before the first underscore.
+    """
+    if card is None or not os.path.isfile(scan_path):
+        return ''
+    os.makedirs(TEST_IMAGE_DIR, exist_ok=True)
+    os.makedirs(MODEL_IMAGE_DIR, exist_ok=True)
+
+    scan_name = os.path.basename(scan_path)
+    scan_crop = crop_set_symbol(scan_path)
+    cardImage = f'{card["set"].upper()}_{scan_name}'
+    scan_crop.save(os.path.join(MODEL_IMAGE_DIR, cardImage))
+
+    match_path = os.path.join(IMAGE_DIR, f'{card["id"]}.png')
+    if os.path.exists(match_path):
+        crop_set_symbol(match_path).save(os.path.join(TEST_IMAGE_DIR, f'{card["id"]}_matched_{scan_name}'))
+        scan_crop.save(os.path.join(TEST_IMAGE_DIR, f'{card["id"]}_compare_{scan_name}'))
+    return cardImage
+
+
+# -------------------
+# ATTEMPT LOG
+# -------------------
+def last_outcomes():
+    """pkCard -> outcome of its latest line in the attempt log."""
+    if not os.path.exists(ATTEMPT_LOG):
+        return {}
+    with open(ATTEMPT_LOG, newline="", encoding="utf-8") as f:
+        return {int(row["pkCard"]): row["outcome"] for row in csv.DictReader(f)}
+
+
+def log_attempt(pkCard, outcome, match, filepath):
+    is_new = not os.path.exists(ATTEMPT_LOG)
+    card, r = match.card, match.reading
+    with open(ATTEMPT_LOG, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if is_new:
+            writer.writerow(LOG_COLUMNS)
+        writer.writerow([
+            datetime.now().isoformat(timespec="seconds"), pkCard, outcome,
+            card["id"] if card else "", describe(card), match.method,
+            r.name if r else "", r.set_code if r else "", r.collector_number if r else "",
+            r.copyright_year if r else "", f"{match.cost:.6f}", "; ".join(match.notes), filepath
+        ])
+
+
+def describe(card):
+    return f'{card["name"]} | {card["set"].upper()} {card["collector_number"]}' if card else "no match"
+
+
+# -------------------
+# STEPS
+# -------------------
+def store(pkCard, match, scan_path, filepath):
+    """Save the only possible printing, or send the match for review."""
+    if match.card:
+        add_to_master(match.card)
+    if match.only_printing:
+        save_to_library(pkCard, match.card)
+        outcome = "saved"
     else:
-        candidates = [' '.join(words)]
+        send_to_verify(pkCard, match.card, scan_path)
+        if match.card:
+            save_name(pkCard, match.card["name"])
+        outcome = "verify"
+    log_attempt(pkCard, outcome, match, filepath)
+    print(f'{pkCard}: {describe(match.card)} [{match.method}] -> {outcome}')
+    return outcome
+
+
+def read_new_cards(limit, tried):
+    """1. No ID, and the set or the name is unknown: read the scan."""
+    cards = query(
+        "SELECT pkCard, [set], filepath "
+        "FROM [dbo].[tbl_MTGCardLibrary] c "
+        "WHERE [cardID] IS NULL AND ([set] = 'XXX' OR cardName = 'XXX') AND filepath IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM [dbo].[tbl_MTGCardLibraryVerify] v WHERE v.pkCard = c.pkCard) "
+        "ORDER BY " + ("NEWID()" if limit else "pkCard")
+    )
+    waiting = len(cards)
+    cards = [c for c in cards if c[0] not in tried]
+    print(f'{len(cards)} new cards to read ({waiting - len(cards)} skipped, already tried)')
+    if limit:
+        cards = cards[:limit]
+
+    counts = {"saved": 0, "verify": 0, "error": 0}
+    cost, errors_in_a_row = 0.0, 0
+    pool = ThreadPoolExecutor(WORKERS)
+    try:
+        jobs = {}
+        for pkCard, setCode, filepath in cards:
+            scan_path = find_scan(setCode, filepath)
+            jobs[pool.submit(cardVision.identify, scan_path)] = (pkCard, scan_path, filepath)
+
+        for job in as_completed(jobs):
+            pkCard, scan_path, filepath = jobs[job]
+            match = job.result()
+            cost += match.cost
+            if match.method.startswith("error"):
+                # not logged as tried, so the next run picks it up again
+                counts["error"] += 1
+                errors_in_a_row += 1
+                print(f'ERROR {match.method} | pkCard={pkCard} file={filepath}')
+                if errors_in_a_row >= MAX_ERRORS_IN_A_ROW:
+                    raise SystemExit(f'Stopping: {errors_in_a_row} cards in a row failed')
+                continue
+            errors_in_a_row = 0
+            try:
+                counts[store(pkCard, match, scan_path, filepath)] += 1
+            except Exception as e:
+                counts["error"] += 1
+                print(f'ERROR [{type(e).__name__}]: {e} | pkCard={pkCard} file={filepath}')
+    finally:
+        pool.shutdown(cancel_futures=True)
+        print(f'{counts["verify"]} sent to verification, {counts["saved"]} saved (only printing), '
+              f'{counts["error"]} errors, ${cost:.4f}')
+
+
+def fill_in_verified_cards():
+    """2. Have ID, but the rest is missing or from before the match: fill it in.
+
+    That is every card with set = XXX, plus every card that was sent for review and has an ID now
+    (it was approved). Those can already have a set, and it can be the wrong one.
+    """
+    outcomes = last_outcomes()
+    cards = [
+        c for c in query(
+            "SELECT [cardID], pkCard, [set], filepath FROM [dbo].[tbl_MTGCardLibrary] "
+            "WHERE [cardID] IS NOT NULL ORDER BY cardName"
+        ) if c[2] == 'XXX' or outcomes.get(c[1]) == "verify"
+    ]
+    print(f'{len(cards)} approved cards to fill in')
+    for cardID, pkCard, setCode, filepath in cards:
+        try:
+            card = cardVision.scryfall_get(f'/cards/{cardID}', gap=0.12)
+            if card is None:
+                print(f'ERROR Scryfall has no card {cardID} | pkCard={pkCard}')
+                continue
+            save_to_library(pkCard, card)
+            # logged so the next run doesn't fill it in again
+            log_attempt(pkCard, "filled", cardVision.CardMatch(card=card, method="approved"), filepath)
+        except Exception as e:
+            print(f'ERROR [{type(e).__name__}]: {e} | cardID={cardID} pkCard={pkCard}')
+
+
+def find_in_set(name, setCode):
+    """Look the name up in a known set, trying other word orders if OCR scrambled it.
+
+    Master table first, then Scryfall. None means go by the scan instead.
+    """
+    words = [w for w in name.split() if len(w) > 2]     # short pieces are OCR noise
+    orders = (itertools.permutations(words) if len(words) <= 4 else [words]) if words else []
+    candidates = list(dict.fromkeys([name] + [' '.join(o) for o in orders]))
 
     for candidate in candidates:
-        if candidate == name:
+        printings = cardVision.local_printings(candidate, setCode.lower())
+        if len(printings) > 1:
+            return None     # several versions in this set, and only the scan can tell which
+        if printings:
+            card = cardVision.scryfall_get(f'/cards/{printings[0]["id"]}', gap=0.12)
+            if card and not card["digital"]:
+                return card
+    for candidate in candidates:
+        card = cardVision.scryfall_get("/cards/named", {"exact": candidate, "set": setCode.lower()})
+        if card:
+            if candidate != name:
+                print(f'  Name scramble succeeded: "{name}" -> "{candidate}"')
+            return None if card["digital"] else card
+    return None
+
+
+def look_up_known_sets(tried):
+    """3. No ID, but the name and set are known."""
+    for pkCard, setCode, cardName, filepath in query(
+        "SELECT pkCard, [set], cardName, filepath "
+        "FROM [dbo].[tbl_MTGCardLibrary] c "
+        "WHERE [cardID] IS NULL AND [set] <> 'XXX' AND cardName <> 'XXX' "
+        "AND NOT EXISTS (SELECT 1 FROM [dbo].[tbl_MTGCardLibraryVerify] v WHERE v.pkCard = c.pkCard) "
+        "ORDER BY [set], cardName"
+    ):
+        if pkCard in tried:
             continue
         try:
-            result = scryfall_call(scrython.cards.Named, exact=candidate, set=set_code)
-            print(f'  Name scramble succeeded: "{name}" -> "{candidate}"')
-            return result
-        except scrython.foundation.ScryfallError as e:
-            if 'No cards found' in str(e):
-                continue
-            raise
-
-    msg = f'No cards found matching "{name}" (tried {len(candidates)} permutations after filtering)'
-    raise scrython.foundation.ScryfallError({'details': msg}, msg)
+            card = find_in_set(cardName, setCode)
+            scan_path = find_scan(setCode, filepath)
+            if card:
+                match = cardVision.CardMatch(card=card, method="name in known set")
+                match.only_printing = len(cardVision.printings_of(card["name"])) == 1
+            else:
+                match = cardVision.identify(scan_path)
+                if match.method.startswith("error"):
+                    print(f'ERROR {match.method} | card={cardName} set={setCode} pkCard={pkCard}')
+                    continue
+            store(pkCard, match, scan_path, filepath)
+        except Exception as e:
+            print(f'ERROR [{type(e).__name__}]: {e} | card={cardName} set={setCode} pkCard={pkCard}')
 
 
 def main():
-    conn = pyodbc.connect(DB_CONN_STR)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT cardName, [set], pkCard, filepath "
-        "FROM [dbo].[tbl_MTGCardLibrary] "
-        "WHERE [cardID] IS NULL AND [set] = 'XXX' AND cardName <> 'XXX' AND filepath like 'imageV3_%' "
-        "ORDER BY [set], cardName"
-    )
-    listOfCards = [list(row) for row in cursor.fetchall()]
-    cursor.close()
-    conn.close()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--skip-tried", action="store_true",
+                        help="Leave out cards that were already tried on an earlier run")
+    parser.add_argument("--retry", action="store_true", help=argparse.SUPPRESS)     # now the default
+    args = parser.parse_args()
 
-    for r in listOfCards:
-        setfinal = r[1]
-        pkCard = r[2]
-        filePath = r[3]
-        matchedCardID = None
-
-        try:
-            conn = pyodbc.connect(DB_CONN_STR)
-            cursor = conn.cursor()
-
-            print('<><><><><><><><><><><><><><><><>')
-            print(r[0])
-
-            data = scryfall_call(scrython.cards.Search, q="++{}".format(r[0]))
-            results = data.data()
-            if len(results) == 1:
-                matchedCardID = results[0]["id"]
-                print(f'Only one result found from Scryfall with name: {r[0]}, using id: {matchedCardID}')
-            else:
-                for card in results:
-                    scryid_to_set[card["id"]] = card["set"].upper()
-                candidate_scryids = [card["id"] for card in results]
-                best_match, score = find_best_match(
-                    os.path.join(IMAGE_ARCH, setfinal, filePath),
-                    candidate_scryids,
-                    True
-                )
-                print('-----------------------------')
-                predicted_set = get_set_for_scryid(best_match)
-                print(pkCard)
-                print(filePath)
-                print(f"Best match: {best_match}")
-                print(f"Score: {score}")
-                print(f"Predicted set: {predicted_set}")
-                cardImage = save_debug_images(
-                    os.path.join(IMAGE_ARCH, setfinal, filePath),
-                    best_match, predicted_set, score
-                )
-                cursor.execute(
-                    "INSERT INTO [dbo].[tbl_MTGCardLibraryVerify] (pkCard, matchCardID, cardImage) VALUES (?, ?, ?)",
-                    pkCard, best_match, cardImage
-                )
-                conn.commit()
-                print(f'Inserted into verification table: pkCard={pkCard}, matchCardID={best_match}')
-                matchedCardID = None
-
-            if matchedCardID is None:
-                cursor.close()
-                conn.close()
-                continue
-
-            card = scryfall_call(scrython.cards.Id, id=matchedCardID)
-
-            try:
-                card_type = card.type_line()
-            except KeyError:
-                card_type = ''
-
-            try:
-                manaCost = card.mana_cost()
-            except KeyError:
-                manaCost = ''
-
-            try:
-                colors = ''.join(card.colors())
-            except KeyError:
-                colors = ''
-
-            try:
-                realName = ''.join(card.name())
-            except KeyError:
-                realName = ''
-
-            try:
-                set = card.set_code().upper()
-            except KeyError:
-                set = ''
-
-            cardId = card.id()
-
-            try:
-                cursor.execute(
-                    "UPDATE [dbo].[tbl_MTGCardLibrary] "
-                    "SET manaCost = ?, color = ?, [type] = ?, [cardID] = ?, cardName = ?, [set] = ? "
-                    "WHERE pkCard = ?",
-                    str(manaCost), str(colors), str(card_type), str(cardId), str(realName), str(set), str(pkCard)
-                )
-                conn.commit()
-            except pyodbc.OperationalError as e:
-                print("Commit failed:", e)
-
-            cursor.close()
-            conn.close()
-
-        except Exception as e:
-            print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
-    
-    # Need to add second and third data set process here.
-    # 2. Have ID but set = XXX
+    load_master_table()
+    tried = set(last_outcomes()) if args.skip_tried else set()
+    read_new_cards(args.limit, tried)
+    if args.limit:
+        return
     print('trying 2nd scenario')
-    conn = pyodbc.connect(DB_CONN_STR)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT [cardID], pkCard "
-        "FROM [dbo].[tbl_MTGCardLibrary] "
-        "WHERE [cardID] IS NOT NULL AND [set] = 'XXX' "
-        "ORDER BY [set], cardName"
-    )
-    listOfCards = [list(row) for row in cursor.fetchall()]
-    cursor.close()
-    conn.close()
-
-    for x in listOfCards:
-        cardID = x[0]
-        pkCard = x[1]
-        try:
-            conn = pyodbc.connect(DB_CONN_STR)
-            cursor = conn.cursor()
-
-            card = scryfall_call(scrython.cards.Id, id=cardID)
-
-            try:
-                card_type = card.type_line()
-            except KeyError:
-                card_type = ''
-
-            try:
-                manaCost = card.mana_cost()
-            except KeyError:
-                manaCost = ''
-
-            try:
-                colors = ''.join(card.colors())
-            except KeyError:
-                colors = ''
-
-            try:
-                realName = ''.join(card.name())
-            except KeyError:
-                realName = ''
-
-            try:
-                set = card.set_code().upper()
-            except KeyError:
-                set = ''
-
-            try:
-                cursor.execute(
-                    "UPDATE [dbo].[tbl_MTGCardLibrary] "
-                    "SET manaCost = ?, color = ?, [type] = ?, cardName = ?, [set] = ? "
-                    "WHERE pkCard = ?",
-                    str(manaCost), str(colors), str(card_type), str(realName), str(set), str(pkCard)
-                )
-                conn.commit()
-            except pyodbc.OperationalError as e:
-                print("Commit failed:", e)
-
-            cursor.close()
-            conn.close()
-
-        except Exception as e:
-            print(f'ERROR [{type(e).__name__}]: {e} | card={r[0]} set={setfinal} pkCard={pkCard}')
-
-
-    # 3. CardID NULL, Card name <> XXX, Set <> XXX
+    fill_in_verified_cards()
     print('trying 3rd scenario')
-    conn = pyodbc.connect(DB_CONN_STR)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT [cardID], pkCard, [set], cardName "
-        "FROM [dbo].[tbl_MTGCardLibrary] "
-        "WHERE [cardID] IS NULL AND [set] <> 'XXX' AND cardName <> 'XXX' "
-        "ORDER BY [set], cardName"
-    )
-    listOfCards = [list(row) for row in cursor.fetchall()]
-    cursor.close()
-    conn.close()
+    look_up_known_sets(tried)
 
-    for x in listOfCards:
-        #cardID = x[0]
-        pkCard = x[1]
-        dbset = x[2]
-        dbcardName = x[3]
-
-        try:
-            conn = pyodbc.connect(DB_CONN_STR)
-            cursor = conn.cursor()
-
-            card = scryfall_call_with_name_scramble(dbcardName, dbset)
-
-            try:
-                card_type = card.type_line()
-            except KeyError:
-                card_type = ''
-
-            try:
-                manaCost = card.mana_cost()
-            except KeyError:
-                manaCost = ''
-
-            try:
-                colors = ''.join(card.colors())
-            except KeyError:
-                colors = ''
-
-            try:
-                realName = ''.join(card.name())
-            except KeyError:
-                realName = ''
-
-            cardId = card.id()
-
-            try:
-                cursor.execute(
-                    "UPDATE [dbo].[tbl_MTGCardLibrary] "
-                    "SET manaCost = ?, color = ?, [type] = ?, cardName = ?, cardID = ? "
-                    "WHERE pkCard = ?",
-                    str(manaCost), str(colors), str(card_type), str(realName), str(cardId), str(pkCard)
-                )
-                conn.commit()
-            except pyodbc.OperationalError as e:
-                print("Commit failed:", e)
-
-            cursor.close()
-            conn.close()
-
-        except Exception as e:
-            print(f'ERROR [{type(e).__name__}]: {e} | card={dbcardName} set={dbset} pkCard={pkCard}')
 
 if __name__ == '__main__':
     main()

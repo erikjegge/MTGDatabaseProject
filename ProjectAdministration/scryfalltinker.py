@@ -1,19 +1,35 @@
-from distro import name
-import scrython
-import requests
-import pytds
-import certifi
-import time
-from decouple import config
+'''
+    Fills tbl_MasterCardTable with every paper printing on Scryfall, and downloads an image of each
+    to Z:/MTGCardImages, named by Scryfall ID. newCards.py matches scans against both.
+
+    Only adds what is missing, so it can be stopped and run again. Digital-only (Arena / Magic
+    Online) sets and cards are left out.
+
+        python scryfalltinker.py                  every set
+        python scryfalltinker.py --dry-run        only count what is missing
+        python scryfalltinker.py --only MH2,MOM   just these sets
+        python scryfalltinker.py --start MDD      from this set on, in Scryfall's order (newest first)
+'''
+import argparse
 import os
+from collections import Counter
+
+import certifi
+import pytds
+from decouple import config
+
+import cardVision
 
 DB_SERVER = config('SERVER')
 DB_NAME = config('DATABASE')
 DB_USER = config('DB_USERNAME')
 DB_PASSWORD = config('DB_PASSWORD')
 
-def get_current_master_sets():
-    with pytds.connect(
+IMAGE_PATH = cardVision.REFERENCE_DIR
+
+
+def connect():
+    return pytds.connect(
         server=DB_SERVER,
         database=DB_NAME,
         user=DB_USER,
@@ -21,135 +37,102 @@ def get_current_master_sets():
         port=1433,
         cafile=certifi.where(),   # enables TLS
         validate_host=True        # validates certificate
-    ) as conn:
-        
+    )
+
+
+def get_master_cards():
+    '''Scryfall ID -> set code, for everything already in the master table.'''
+    with connect() as conn:
         with conn.cursor() as cursor:
+            cursor.execute("SELECT [ScryID], [SetCode] FROM [dbo].[tbl_MasterCardTable]")
+            return {row[0].strip().lower(): row[1].strip().upper() for row in cursor.fetchall()}
 
-            sql = "SELECT [CardName],[ScryID],[SetCode],[pkid] FROM [dbo].[tbl_MasterCardTable]"
-            cursor.execute(sql)
-            sets = cursor.fetchall()
 
-    return [s[0] for s in sets]
-
-def insert_master_cards(card_list):
-    with pytds.connect(
-        server=DB_SERVER,
-        database=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        port=1433,
-        cafile=certifi.where(),   # enables TLS
-        validate_host=True        # validates certificate
-    ) as conn:
-        
+def insert_master_cards(cards):
+    sql = """
+    INSERT INTO dbo.tbl_MasterCardTable (CardName, ScryID, SetCode)
+    SELECT %s, %s, %s
+    WHERE NOT EXISTS (
+        SELECT 1 FROM dbo.tbl_MasterCardTable WHERE ScryID = %s
+    )
+    """
+    with connect() as conn:
         with conn.cursor() as cursor:
-
-            sql = """
-            INSERT INTO dbo.tbl_MasterCardTable (CardName, ScryID, SetCode)
-            SELECT %s, %s, %s
-            WHERE NOT EXISTS (
-                SELECT 1 FROM dbo.tbl_MasterCardTable WHERE ScryID = %s
-            )
-            """
-
-            cursor.executemany(sql, card_list)
-
+            cursor.executemany(sql, [(c['name'], c['id'], c['set'].upper(), c['id']) for c in cards])
         conn.commit()
 
-    print(f"{len(card_list)} cards inserted successfully.")
-
-def save_image(path, url, name):
-    file_path = f"{path}{name}.png"
-
-    # 🔥 Skip if already exists
-    if os.path.exists(file_path):
-        return
-
-    response = requests.get(url, stream=True)
-
-    if response.status_code == 200:
-        with open(file_path, "wb") as f:
-            for chunk in response.iter_content(1024):
-                f.write(chunk)
 
 def get_all_cards_in_set(code):
-    url = f"https://api.scryfall.com/cards/search?q=set:{code}"
-    all_cards = []
+    '''Every version of every paper card in the set, not just one version of each.'''
+    page = cardVision.scryfall_get("/cards/search", {
+        "q": f"set:{code}", "unique": "prints", "include_extras": "true", "include_variations": "true"
+    })
+    cards = []
+    while page:
+        cards += page["data"]
+        more = page.get("has_more")
+        page = cardVision.scryfall_get(page["next_page"].replace(cardVision.SCRYFALL, "")) if more else None
+    return [c for c in cards if not c["digital"]]
 
-    while url:
-        response = requests.get(url)
 
-        # 🔥 Catch HTTP errors
-        if response.status_code != 200:
-            print(f"HTTP error {response.status_code} for set {code}")
-            break
+def choose_sets(only, start):
+    sets = [s for s in cardVision.scryfall_get("/sets")["data"] if not s["digital"]]
+    codes = [s["code"].upper() for s in sets]
+    for code in only + ([start] if start else []):
+        if code not in codes:
+            raise SystemExit(f"{code} is not a paper set on Scryfall")
+    if only:
+        return [s for s in sets if s["code"].upper() in only]
+    return sets[codes.index(start):] if start else sets
 
-        data = response.json()
 
-        # 🔥 Catch Scryfall errors
-        if "data" not in data:
-            print(f"Scryfall error for set {code}: {data}")
-            break
+def main():
+    parser = argparse.ArgumentParser(description='Load paper cards and images from Scryfall.')
+    parser.add_argument('--only', default='', help='Comma-separated set codes')
+    parser.add_argument('--start', default='', help='Set code to start from')
+    parser.add_argument('--dry-run', action='store_true', help='Count what is missing, change nothing')
+    args = parser.parse_args()
 
-        all_cards.extend(data["data"])
+    sets = choose_sets([c.strip().upper() for c in args.only.split(',') if c.strip()], args.start.strip().upper())
+    master = get_master_cards()
+    images = {f[:-4].lower() for f in os.listdir(IMAGE_PATH) if f.lower().endswith('.png')}
+    in_set = Counter(master.values())
+    no_image = Counter(code for card_id, code in master.items() if card_id not in images)
 
-        if data.get("has_more"):
-            url = data.get("next_page")
-        else:
-            url = None
-
-    return all_cards
-
-IMAGE_PATH = "Z:/MTGCardImages/"
-url = "https://api.scryfall.com/sets"
-data = requests.get(url).json()
-
-sets = []
-card_list = []
-
-for s in data["data"]:
-    sets.append((s["name"], s["code"].upper()))
-
-# 🔥 NEW: trim sets to start FROM...   TSR
-start_code = "TSR"
-
-start_index = next(
-    (i for i, (_, code) in enumerate(sets) if code == start_code),
-    None
-)
-
-if start_index is None:
-    raise ValueError(f"Start set {start_code} not found in Scryfall data")
-
-sets = sets[start_index:]
-
-for name, code in sets:
-    card_list = []
-    print(f"{name} = {code}")
-    try:
-        time.sleep(1)
-        cards = get_all_cards_in_set(code)
-        time.sleep(1)
-    except scrython.foundation.ScryfallError:
-        print(f"Error occurred while fetching cards for set: {name}")
-        continue
-
-    for card in cards:
-        card_list.append([card['name'], card['id'], card['set'].upper()])
+    total_cards = total_images = 0
+    failed = []
+    for s in sets:
+        code = s["code"].upper()
+        if in_set[code] >= s["card_count"] and not no_image[code]:
+            continue    # nothing missing
         try:
-            image_url = card.get("image_uris", {}).get("normal")
-
-            if image_url:
-                save_image(IMAGE_PATH, image_url, card["id"])
+            cards = get_all_cards_in_set(s["code"])
+            new_cards = [c for c in cards if c["id"] not in master]
+            new_images = [c for c in cards if c["id"] not in images and cardVision.image_url(c)]
+            if not new_cards and not new_images:
+                continue
+            print(f'{s["name"]} = {code}: {len(new_cards)} new cards, {len(new_images)} new images')
+            if args.dry_run:
+                total_images += len(new_images)
             else:
-                print(f"No image for {card['name']}")
-
+                if new_cards:
+                    insert_master_cards(new_cards)
+                for card in new_images:
+                    try:
+                        cardVision.save_image(card)
+                        total_images += 1
+                    except Exception as e:
+                        failed.append(card["id"])
+                        print(f'Error saving image for {card["name"]}: {e}')
+            total_cards += len(new_cards)
         except Exception as e:
-            print(f"Error saving image for {card['name']}: {e}")
+            failed.append(code)
+            print(f'ERROR [{type(e).__name__}] in set {code}: {e}')
 
-    card_list_fixed = [(c[0], c[1], c[2], c[1]) for c in card_list]
-    insert_master_cards(card_list_fixed)
+    print(f'{"Missing" if args.dry_run else "Added"}: {total_cards} cards, {total_images} images')
+    if failed:
+        print(f'{len(failed)} failed, run again to retry: {failed[:20]}')
 
-print(f"Total sets: {len(sets)}"
-      f"\nTotal cards: {len(card_list)}")
 
+if __name__ == '__main__':
+    main()

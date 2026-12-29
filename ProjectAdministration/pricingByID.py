@@ -63,11 +63,42 @@ def flush_batch(cursor, conn, sql, batch):
         print("Commit failed:", e)
 
 
+def copy_tcg_ids(conn):
+    '''Fill in a missing tcgPlayerID from another copy of the same printing.
+
+    --new-only skips cards that already have a price, so a new copy of a card already in the
+    library would never get its ID. Skips printings whose copies disagree on the ID.
+    '''
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE c SET tcgPlayerID = known.tcgPlayerID "
+        "FROM [dbo].[tbl_MTGCardLibrary] c "
+        "JOIN (SELECT cardID, MIN(tcgPlayerID) AS tcgPlayerID FROM [dbo].[tbl_MTGCardLibrary] "
+        "      WHERE cardID IS NOT NULL AND tcgPlayerID IS NOT NULL "
+        "      GROUP BY cardID HAVING MIN(tcgPlayerID) = MAX(tcgPlayerID)) known ON known.cardID = c.cardID "
+        "WHERE c.tcgPlayerID IS NULL"
+    )
+    count = cursor.rowcount
+    conn.commit()
+    print(f'{count} missing TCGplayer IDs copied from another copy of the card')
+    return count
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Pull Scryfall prices into tbl_MTGPriceHistory.')
     parser.add_argument('--new-only', action='store_true',
                         help='Only price cards that have no record in tbl_MTGPriceHistory yet')
+    parser.add_argument('--copy-tcg-ids', action='store_true',
+                        help='Only fill in missing TCGplayer IDs from other copies, no pricing')
     args = parser.parse_args()
+
+    if args.copy_tcg_ids:
+        conn = get_connection()
+        try:
+            copy_tcg_ids(conn)
+        finally:
+            conn.close()
+        raise SystemExit
 
     sql = (
         "INSERT INTO [dbo].[tbl_MTGPriceHistory] VALUES(?, ?, ?, ?)"
@@ -106,5 +137,6 @@ if __name__ == '__main__':
             flush_batch(cursor, conn, sql, batch)
         if tcg_batch:
             flush_batch(cursor, conn, tcg_sql, tcg_batch)
+        copy_tcg_ids(conn)
     finally:
         conn.close()

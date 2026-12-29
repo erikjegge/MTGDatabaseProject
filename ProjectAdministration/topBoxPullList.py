@@ -28,11 +28,14 @@
         python topBoxPullList.py --exclude 23,31 # top 5 boxes, skipping boxes 23 and 31
         python topBoxPullList.py --boxCode 99    # one box     -> BoxCode_99_YYYY-MM-DD.xlsx
         python topBoxPullList.py --boxCode 99 --all  # every card -> BoxCode_99_All_YYYY-MM-DD.xlsx
+        python topBoxPullList.py --boxCode 99 --subBoxCode 1  # one sub-box -> BoxCode_99_SB1_YYYY-MM-DD.xlsx
 
     Single-box mode skips the top-box ranking (so it works for the excluded
     working/holding boxes too) and writes just that box's tab, no Summary.
     Adding --all drops the price/FivePVD/Damaged filters and includes cards with
     no TCGplayer SKU row, so the tab lists everything in the box.
+    Adding --subBoxCode limits the tab to that sub-box and lists every card in it
+    (it implies --all).
     Output is written to OUTPUT_DIR.
 '''
 import argparse
@@ -114,7 +117,7 @@ FROM dbo.vw_getCardPrices vgcp
 WHERE vgcp.EstPrice >= .25
   AND vgcp.FivePVD >= 0
   AND vgcp.Damaged <> 1
-  AND vgcp.boxCode = ?
+  AND vgcp.boxCode = ?{sub_box_filter}
 ORDER BY FivePVD DESC
 '''
 
@@ -125,7 +128,7 @@ SELECT *
 FROM dbo.vw_getCardPrices vgcp
 	LEFT JOIN [dbo].[tbl_TCGSkus_Crosstab] ttc ON vgcp.[tcgPlayerID] = ttc.[tcgPlayerID]
     LEFT JOIN dbo.tbl_MTGSetLibrary csl ON vgcp.[set] = csl.[setCode]
-WHERE vgcp.boxCode = ?
+WHERE vgcp.boxCode = ?{sub_box_filter}
 ORDER BY FivePVD DESC
 '''
 
@@ -148,10 +151,16 @@ def get_top_boxes(conn, exclude=()):
     ]
 
 
-def get_box_cards(conn, box_code, include_all=False):
-    '''Returns (column names, rows) for one box.'''
+def get_box_cards(conn, box_code, include_all=False, sub_box_code=None):
+    '''Returns (column names, rows) for one box, or just one of its sub-boxes.'''
+    sql = BOX_ALL_CARDS_SQL if include_all else BOX_CARDS_SQL
+    params = [box_code]
+    sub_box_filter = ''
+    if sub_box_code is not None:
+        sub_box_filter = '\n  AND vgcp.subBoxCode = ?'
+        params.append(sub_box_code)
     cursor = conn.cursor()
-    cursor.execute(BOX_ALL_CARDS_SQL if include_all else BOX_CARDS_SQL, box_code)
+    cursor.execute(sql.format(sub_box_filter=sub_box_filter), *params)
     columns = [col[0] for col in cursor.description]
     return columns, [list(row) for row in cursor.fetchall()]
 
@@ -222,6 +231,8 @@ def main():
     parser = argparse.ArgumentParser(description='Build a box pull list workbook.')
     parser.add_argument('--boxCode', type=int,
                         help='Only build the pull list for this box instead of the top 5')
+    parser.add_argument('--subBoxCode', type=int,
+                        help='With --boxCode, include every card in this sub-box (implies --all)')
     parser.add_argument('--all', action='store_true',
                         help='With --boxCode, include every card in the box (no price/FivePVD/Damaged filters)')
     parser.add_argument('--exclude', type=_box_code_list, default=[],
@@ -229,12 +240,21 @@ def main():
     args = parser.parse_args()
     if args.all and args.boxCode is None:
         parser.error('--all requires --boxCode')
+    if args.subBoxCode is not None and args.boxCode is None:
+        parser.error('--subBoxCode requires --boxCode')
     if args.exclude and args.boxCode is not None:
         parser.error('--exclude only applies to the default top 5 mode, not --boxCode')
 
+    # A sub-box run lists every card in that sub-box, the same as --all
+    if args.subBoxCode is not None:
+        args.all = True
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if args.boxCode is not None:
-        suffix = '_All' if args.all else ''
+        if args.subBoxCode is not None:
+            suffix = f'_SB{args.subBoxCode}'
+        else:
+            suffix = '_All' if args.all else ''
         out_path = os.path.join(OUTPUT_DIR, f'BoxCode_{args.boxCode}{suffix}_{date.today():%Y-%m-%d}.xlsx')
     else:
         out_path = os.path.join(OUTPUT_DIR, f'TopBoxes_{date.today():%Y-%m-%d}.xlsx')
@@ -242,8 +262,10 @@ def main():
     conn = get_connection()
     try:
         if args.boxCode is not None:
-            columns, rows = get_box_cards(conn, args.boxCode, include_all=args.all)
-            print(f'Box {args.boxCode}: {len(rows)} cards{" (all)" if args.all else " to pull"}')
+            columns, rows = get_box_cards(conn, args.boxCode, include_all=args.all,
+                                          sub_box_code=args.subBoxCode)
+            sub_box = f' sub-box {args.subBoxCode}' if args.subBoxCode is not None else ''
+            print(f'Box {args.boxCode}{sub_box}: {len(rows)} cards{" (all)" if args.all else " to pull"}')
             box = {'boxCode': args.boxCode, 'hitCount': None, 'totalEstPrice': None}
             write_workbook([box], {args.boxCode: (columns, rows)}, out_path, include_summary=False)
             print(f'Wrote {out_path}')
