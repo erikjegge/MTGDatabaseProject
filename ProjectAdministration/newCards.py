@@ -5,9 +5,13 @@
     review, unless Scryfall has exactly one printing of the card, in which case there is nothing
     to choose between and it is saved straight to the library.
 
-        python newCards.py               every new card
+    Cards are matched against tbl_MasterCardTable and the images in Z:/MTGCardImages (both filled by
+    scryfalltinker.py). Scryfall is only searched when nothing there fits. A paper printing found
+    that way is added to both, and digital-only printings are never matched.
+
+        python newCards.py               every card without a cardID that isn't waiting for review
         python newCards.py --limit 25    a random 25 of them (scan reading step only)
-        python newCards.py --retry       also re-read cards that were already tried
+        python newCards.py --skip-tried  leave out cards that were already tried on an earlier run
 '''
 import argparse
 import csv
@@ -33,8 +37,8 @@ IMAGE_ARCH = "Z:/MTGArchived"
 TEST_IMAGE_DIR = "Z:/MTGTest/SetMatchTest"
 MODEL_IMAGE_DIR = "Z:/MTGTest/ModelImages"
 
-# One line per card tried. Rejected matches are deleted from the verify table, so without this
-# they would be read (and paid for) again on every run, with the same answer.
+# One line per card tried. Cards that still have no cardID are tried again on every run, including
+# ones whose match was rejected. --skip-tried uses this log to leave them out.
 ATTEMPT_LOG = "Z:/MTGTest/cardVisionAttempts.csv"
 LOG_COLUMNS = ["time", "pkCard", "outcome", "matchCardID", "match", "method", "read_name",
                "read_set", "read_number", "read_year", "cost", "notes", "file"]
@@ -63,6 +67,30 @@ def execute(sql, *params):
         conn.commit()
     finally:
         conn.close()
+
+
+def load_master_table():
+    rows = query("SELECT ScryID, CardName, SetCode FROM [dbo].[tbl_MasterCardTable] "
+                 "WHERE ScryID IS NOT NULL AND CardName IS NOT NULL AND SetCode IS NOT NULL")
+    cardVision.load_catalog(rows)
+    print(f'{len(rows)} printings in the master table')
+
+
+def add_to_master(card):
+    """Keep a paper printing found on Scryfall, so it is matched locally next time."""
+    if cardVision.in_catalog(card) or card["digital"]:
+        return
+    execute(
+        "INSERT INTO [dbo].[tbl_MasterCardTable] (CardName, ScryID, SetCode) SELECT ?, ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM [dbo].[tbl_MasterCardTable] WHERE ScryID = ?)",
+        card["name"], card["id"], card["set"].upper(), card["id"]
+    )
+    cardVision.add_to_catalog(card["id"], card["name"], card["set"])
+    print(f'  added to the master table: {describe(card)}')
+    try:
+        cardVision.save_image(card)
+    except Exception as e:      # the match is still good without the image
+        print(f'  image not saved [{type(e).__name__}]: {e}')
 
 
 def save_to_library(pkCard, card):
@@ -147,11 +175,12 @@ def save_review_images(scan_path, card):
 # -------------------
 # ATTEMPT LOG
 # -------------------
-def already_tried():
+def last_outcomes():
+    """pkCard -> outcome of its latest line in the attempt log."""
     if not os.path.exists(ATTEMPT_LOG):
-        return set()
+        return {}
     with open(ATTEMPT_LOG, newline="", encoding="utf-8") as f:
-        return {int(row["pkCard"]) for row in csv.DictReader(f)}
+        return {int(row["pkCard"]): row["outcome"] for row in csv.DictReader(f)}
 
 
 def log_attempt(pkCard, outcome, match, filepath):
@@ -178,6 +207,8 @@ def describe(card):
 # -------------------
 def store(pkCard, match, scan_path, filepath):
     """Save the only possible printing, or send the match for review."""
+    if match.card:
+        add_to_master(match.card)
     if match.only_printing:
         save_to_library(pkCard, match.card)
         outcome = "saved"
@@ -240,38 +271,55 @@ def read_new_cards(limit, tried):
 
 
 def fill_in_verified_cards():
-    """2. Have ID but set = XXX: the match was approved, so fill in the rest."""
-    for cardID, pkCard in query(
-        "SELECT [cardID], pkCard FROM [dbo].[tbl_MTGCardLibrary] "
-        "WHERE [cardID] IS NOT NULL AND [set] = 'XXX' ORDER BY cardName"
-    ):
+    """2. Have ID, but the rest is missing or from before the match: fill it in.
+
+    That is every card with set = XXX, plus every card that was sent for review and has an ID now
+    (it was approved). Those can already have a set, and it can be the wrong one.
+    """
+    outcomes = last_outcomes()
+    cards = [
+        c for c in query(
+            "SELECT [cardID], pkCard, [set], filepath FROM [dbo].[tbl_MTGCardLibrary] "
+            "WHERE [cardID] IS NOT NULL ORDER BY cardName"
+        ) if c[2] == 'XXX' or outcomes.get(c[1]) == "verify"
+    ]
+    print(f'{len(cards)} approved cards to fill in')
+    for cardID, pkCard, setCode, filepath in cards:
         try:
             card = cardVision.scryfall_get(f'/cards/{cardID}', gap=0.12)
             if card is None:
                 print(f'ERROR Scryfall has no card {cardID} | pkCard={pkCard}')
                 continue
             save_to_library(pkCard, card)
+            # logged so the next run doesn't fill it in again
+            log_attempt(pkCard, "filled", cardVision.CardMatch(card=card, method="approved"), filepath)
         except Exception as e:
             print(f'ERROR [{type(e).__name__}]: {e} | cardID={cardID} pkCard={pkCard}')
 
 
 def find_in_set(name, setCode):
-    """Look the name up in a known set, trying other word orders if OCR scrambled it."""
-    def lookup(candidate):
-        return cardVision.scryfall_get("/cards/named", {"exact": candidate, "set": setCode.lower()})
+    """Look the name up in a known set, trying other word orders if OCR scrambled it.
 
-    card = lookup(name)
-    if card:
-        return card
+    Master table first, then Scryfall. None means go by the scan instead.
+    """
     words = [w for w in name.split() if len(w) > 2]     # short pieces are OCR noise
-    if not words:
-        return None
-    orders = itertools.permutations(words) if len(words) <= 4 else [words]
-    for candidate in dict.fromkeys(' '.join(o) for o in orders):
-        card = lookup(candidate) if candidate != name else None
+    orders = (itertools.permutations(words) if len(words) <= 4 else [words]) if words else []
+    candidates = list(dict.fromkeys([name] + [' '.join(o) for o in orders]))
+
+    for candidate in candidates:
+        printings = cardVision.local_printings(candidate, setCode.lower())
+        if len(printings) > 1:
+            return None     # several versions in this set, and only the scan can tell which
+        if printings:
+            card = cardVision.scryfall_get(f'/cards/{printings[0]["id"]}', gap=0.12)
+            if card and not card["digital"]:
+                return card
+    for candidate in candidates:
+        card = cardVision.scryfall_get("/cards/named", {"exact": candidate, "set": setCode.lower()})
         if card:
-            print(f'  Name scramble succeeded: "{name}" -> "{candidate}"')
-            return card
+            if candidate != name:
+                print(f'  Name scramble succeeded: "{name}" -> "{candidate}"')
+            return None if card["digital"] else card
     return None
 
 
@@ -305,10 +353,13 @@ def look_up_known_sets(tried):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--retry", action="store_true")
+    parser.add_argument("--skip-tried", action="store_true",
+                        help="Leave out cards that were already tried on an earlier run")
+    parser.add_argument("--retry", action="store_true", help=argparse.SUPPRESS)     # now the default
     args = parser.parse_args()
 
-    tried = set() if args.retry else already_tried()
+    load_master_table()
+    tried = set(last_outcomes()) if args.skip_tried else set()
     read_new_cards(args.limit, tried)
     if args.limit:
         return
